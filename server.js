@@ -3,7 +3,16 @@
 import { app, COLLECTIONS, hidden, getDb, writeDb, isAdminUser, GROUPS_ADMIN_ERROR, OrderStatus, canonicalOrderStatus, inventoryWriteRefusal, customerCreateRefusal, genericMoneyWriteGate, ORDER_CREATE_DENIED, ORDER_CREATE_LOCKED_REASON, ORDER_EDIT_LOCKED_REASON, ORDER_LINE_WRITE_DENIED, statusRuleWho, createRefusal, saveRefusal, statusRuleReply, systemMoneyRowRefusal, ledgerRoleRefusal, ledgerCreateRefusal, ledgerDateTextOk, orderCustomerNameAsStored, customerNameAsStored, wsPartyName, configWriteRefusal, prepareSettingsSave, settingsSecretsWrapJson, stripClientCipher, relayWrapJson, relaySaveCheck, orderFraction, staleRefusal, sameUserName, userRolesInput, firstFraction, partFractionBody, actionRoleDenied, sameJsonValue, hashPassword, oddPartsInRequest, partsRefusalBody } from './lib/helpers.js';
 
 //==== region r01 ====
+// A write request without a JSON body leaves req.body undefined. It gets an empty object, so the role and lock gates
+// (also those further down) answer as they do for {}, and it is refused with 400 before anything is stored.
+const NO_BODY = { error: 'Refused: the request has no JSON body, nothing was changed.', errorAr: 'مرفوض: الطلب لا يحتوي على بيانات JSON، لم يتم تغيير أي شيء.' };
+const takeNoBody = (req) => {
+    if (req.body && typeof req.body === 'object') return false;
+    req.body = {};
+    return true;
+};
 const addToCollection = (col) => (req, res) => {
+    const noBody = col !== 'ledger' && takeNoBody(req); // a ledger entry answers its own 400 below
     if (col === 'ledger' && req.body && typeof req.body.type === 'string') req.body.type = req.body.type.trim().toUpperCase();
     if (col === 'inventory') { const iw = inventoryWriteRefusal(req, getDb(req)); if (iw) return res.status(403).json(iw); }
     if (col === 'customers') { const cc = customerCreateRefusal(req, getDb(req)); if (cc) return res.status(403).json(typeof cc === 'string' ? { error: cc } : cc); }
@@ -52,6 +61,7 @@ const addToCollection = (col) => (req, res) => {
     if (col === 'userGroups' && !isAdminUser(req)) {
         return res.status(403).json({ error: GROUPS_ADMIN_ERROR });
     }
+    if (noBody) return res.status(400).json(NO_BODY);
 //==== end r01 ====
     db[col].push(newItem); writeDb(db);
     return res.status(201).json(newItem);
@@ -60,6 +70,7 @@ const addToCollection = (col) => (req, res) => {
 //==== region r02 ====
 const updateInCollection = (col) => (req, res) => {
     let poDroppedS = 0, lineCntS = 0; const rcvOutS = [];
+    const noBody = takeNoBody(req);
     const db = getDb(req);
     if (col === 'inventory') { const iw = inventoryWriteRefusal(req, db); if (iw) return res.status(403).json(iw); }
     if (!db[col]) db[col] = [];
@@ -71,6 +82,7 @@ const updateInCollection = (col) => (req, res) => {
     if (col === 'settings') req.body = stripClientCipher(req.body, index === -1 ? null : db[col][index]).body;
     if (col === 'settings') { relayWrapJson(req, res); const rs = relaySaveCheck(req, index === -1 ? null : db[col][index], req.body); if (rs.error) return res.status(rs.status).json({ error: rs.error, ...(rs.code ? { code: rs.code } : {}) }); req.body = rs.body; }
     if (index === -1) {
+        if (noBody) return res.status(404).json({ error: "Item not found" });
         // [block 5] creating a missing settings / modules record: code not shown, keep this line
         return res.status(404).json({ error: "Item not found" });
     }
@@ -119,6 +131,7 @@ const updateInCollection = (col) => (req, res) => {
     }
     if (col === 'users' && req.body && req.body.roles !== undefined && !sameJsonValue(req.body.roles, oldItem.roles)) { const ur = userRolesInput(req.body.roles); if (ur.error) return res.status(400).json(ur); updated.roles = ur.roles; }
     if (col === 'users' && req.body.password) updated.password = hashPassword(req.body.password);
+    if (noBody && ['orders', 'customers', 'users', 'settings'].includes(col)) return res.status(400).json(NO_BODY);
 //==== end r02 ====
     if (col === 'settings') { const margin = req.body.minimumMarginPct; if (margin !== undefined) updated.minimumMarginPct = margin; }
     db[col][index] = updated; writeDb(db);
@@ -132,6 +145,7 @@ for (const col of COLLECTIONS) {
 
 //==== region r03 ====
 app.post('/api/v1/orders/:id/items', (req, res) => {
+    const noBody = takeNoBody(req);
     const db = getDb(req);
     const user = req.headers['x-user'] || 'System';
     const order = (db.orders || []).find(o => o.id === req.params.id);
@@ -140,6 +154,7 @@ app.post('/api/v1/orders/:id/items', (req, res) => {
     { const lk = ORDER_EDIT_LOCKED_REASON(req, order); if (lk) return res.status(403).json({ error: lk }); }
     { const st = staleRefusal(order, req.body?.recordRev); if (st) return res.status(409).json(st); delete req.body?.recordRev; }
     // [block 11] check of a closed contract: code not shown, keep this line
+    if (noBody) return res.status(400).json(NO_BODY);
     const item = req.body;
     if (firstFraction([item.quantity]) !== undefined) return res.status(400).json({ error: `Rejected: fraction ${item.quantity} is not allowed (whole units only).` });
     { const fpA = orderFraction({ items: [{ components: Array.isArray(item.components) ? item.components : [] }] }); if (fpA !== undefined) return res.status(400).json(partFractionBody(fpA)); }
@@ -150,6 +165,7 @@ app.post('/api/v1/orders/:id/items', (req, res) => {
 
 //==== region r04 ====
 app.put('/api/v1/orders/:id/items/:itemId', (req, res) => {
+    const noBody = takeNoBody(req);
     const db = getDb(req);
     const user = req.headers['x-user'] || 'System';
     const order = (db.orders || []).find(o => o.id === req.params.id);
@@ -161,6 +177,7 @@ app.put('/api/v1/orders/:id/items/:itemId', (req, res) => {
     const itemIdx = order.items.findIndex(it => it.id === req.params.itemId);
     if (itemIdx === -1) return res.status(404).json({ error: "Order item not found" });
     // [block 12] check of a closed contract: code not shown, keep this line
+    if (noBody) return res.status(400).json(NO_BODY);
     const oldItem = order.items[itemIdx];
     { const why = oddPartsInRequest(req.body.components, oldItem && oldItem.components); if (why) return res.status(400).json(partsRefusalBody(itemIdx + 1, why)); }
 //==== end r04 ====
